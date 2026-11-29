@@ -1,6 +1,7 @@
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from geometry_msgs.msg import Twist
 from std_msgs.msg import Float32
 from nav_msgs.msg import Odometry, Path # Added Path import
 import numpy as np
@@ -18,6 +19,9 @@ control_period = 0.1
 MAX_THROTTLE = 1.0   
 MAX_LOG_LEN = 200    
 STOP_TOLERANCE = 0.2  # [m] Distance to final point to kill throttle
+GAZEBO_MAX_SPEED = 4.16667  # m/s
+GAZEBO_WHEELBASE = 1.8  # m
+GAZEBO_STEERING_LIMIT = 20.0  # degrees
 
 class PIDController(Node):
     def __init__(self): 
@@ -52,6 +56,11 @@ class PIDController(Node):
         self.create_subscription(Float32, '/target_velocity', self.target_cb, qos)
         self.create_subscription(Path, '/path', self.path_cb, qos) # Added path sub
         self.throttle_pub = self.create_publisher(Float32, '/throttle', qos)
+        self.cmd_vel_pub = None
+        self.steering_rad = None
+        if self.declare_parameter('use_gazebo', False).value:
+            self.cmd_vel_pub = self.create_publisher(Twist, '/cmd_vel', qos)
+            self.create_subscription(Float32, '/steer', self.steer_cb, qos)
         self.create_subscription(Float32, '/stop_signal', self.stop_cb, qos)
         self.create_timer(control_period, self.control_loop)
 
@@ -67,6 +76,23 @@ class PIDController(Node):
     def target_cb(self, msg): 
         self.target_v = msg.data
 
+    def steer_cb(self, msg):
+        steering_deg = np.clip(msg.data, -GAZEBO_STEERING_LIMIT, GAZEBO_STEERING_LIMIT)
+        self.steering_rad = math.radians(steering_deg)
+
+    def publish_throttle(self, throttle):
+        self.throttle_pub.publish(Float32(data=float(throttle)))
+        if self.cmd_vel_pub is None:
+            return
+
+        command = Twist()
+        if self.steering_rad is not None:
+            command.linear.x = float(np.clip(throttle, 0.0, 1.0)) * GAZEBO_MAX_SPEED
+            command.angular.z = (
+                command.linear.x * math.tan(self.steering_rad) / GAZEBO_WHEELBASE
+            )
+        self.cmd_vel_pub.publish(command)
+
     def path_cb(self, msg):
         # Extract the final waypoint from the path
         if len(msg.poses) > 0:
@@ -77,7 +103,7 @@ class PIDController(Node):
         if self.stop_signal:
             self.get_logger().info("🛑 Stop signal received! Cutting throttle.")
             # Stop by publishing 0 throttle
-            self.throttle_pub.publish(Float32(data=0.0)) 
+            self.publish_throttle(0.0)
             
             # Reset integral and last error to prevent overshoot
             self.integral_error = 0.0
@@ -144,7 +170,7 @@ class PIDController(Node):
                 throttle = np.clip(p_term + i_term + d_term, -1.0, MAX_THROTTLE)
 
         # Publish throttle and log data
-        self.throttle_pub.publish(Float32(data=float(throttle)))
+        self.publish_throttle(throttle)
 
         with self.lock:
             self.time_log.append(current_time)
