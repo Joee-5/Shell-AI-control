@@ -523,6 +523,7 @@ class GlobalPlanner(Node):
         self.create_subscription(Bool, '/start_signal', self.start_cb, 10)
 
         self.viz_pub = self.create_publisher(Path, '/viz_path', 10)
+        self.path_pub = self.create_publisher(Path, '/path', 10)
         self.debug_pub = self.create_publisher(MarkerArray, '/planner_debug', 10)
 
         if SHELL_MSGS:
@@ -632,6 +633,19 @@ class GlobalPlanner(Node):
                 traj.points.append(p)
 
         self.viz_pub.publish(ros_path)
+
+        # For external controllers (like control_test/pid_node and pure_node) on closed tracks:
+        # Avoid putting the final waypoint (poses[-1]) exactly under the car at startup,
+        # otherwise dist_to_end < 0.2m triggers an immediate throttle kill.
+        # Instead, end the path ~3 meters behind the start line so the car completes the full lap before stopping.
+        if is_closed_loop and len(ros_path.poses) > 5:
+            ctrl_path = Path()
+            ctrl_path.header = ros_path.header
+            ctrl_path.poses = ros_path.poses[:-3]
+            self.path_pub.publish(ctrl_path)
+        else:
+            self.path_pub.publish(ros_path)
+
         if traj: self.traj_pub.publish(traj)
 
     def publish_debug(self, goal):

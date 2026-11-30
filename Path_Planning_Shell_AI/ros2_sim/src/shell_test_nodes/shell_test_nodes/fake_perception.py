@@ -570,13 +570,29 @@ class FakePerception(Node):
         self.right_pub = self.create_publisher(Boundary, '/right_boundary', 10)
         self.obs_pub = self.create_publisher(ObstacleArray, '/obstacles', 10)
 
-        dae_path = '/home/seif/Desktop/Racing_Team/shell_urban_simulator/src/shell_car_model/track/meshes/track.dae'
+        # Candidate paths to locate track.dae across different team setups:
+        dae_candidates = [
+            # 1. Official installed package location (standard ROS 2):
+            os.path.join(os.path.expanduser('~'), 'Desktop/Racing_Team/shell_urban_simulator/src/shell_car_model/track/meshes/track.dae'),
+            os.path.join(os.path.expanduser('~'), 'Desktop/racing team/shell_urban_simulator/src/shell_car_model/track/meshes/track.dae'),
+            # 2. Inside the control repository (track_testing_ws):
+            os.path.join(os.path.dirname(__file__), '../../../../../../track_testing_ws/src/track_visualizer/meshes/track.dae'),
+            # 3. Direct relative to home:
+            os.path.expanduser('~/shellsim/Shell-AI-control/track_testing_ws/src/track_visualizer/meshes/track.dae'),
+        ]
+        dae_path = None
+        for cand in dae_candidates:
+            cand = os.path.abspath(cand)
+            if os.path.exists(cand):
+                dae_path = cand
+                break
+
         self.is_random_mode = map_name.startswith('random')
 
-        if map_name == 'gazebo' and os.path.exists(dae_path):
+        if map_name == 'gazebo' and dae_path and os.path.exists(dae_path):
             self.left_points, self.right_points, self.obstacles = extract_gazebo_track_from_dae(dae_path)
             self.get_logger().info(
-                f"[map_name=gazebo] Loaded EXACT Gazebo track from track.dae: "
+                f"[map_name=gazebo] Loaded EXACT Gazebo track from {dae_path}: "
                 f"{len(self.left_points)} left pts, {len(self.right_points)} right pts, "
                 f"{len(self.obstacles)} cylinder obstacles."
             )

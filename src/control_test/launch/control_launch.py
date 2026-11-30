@@ -19,11 +19,11 @@ def generate_launch_description():
         ),
 
         # 1. Path Publisher Node (The Track)
-        Node(
-            package='control_test',
-            executable='path_node',
-            name='path_node'
-        ),
+        # Node(
+        #     package='control_test',
+        #     executable='path_node',
+        #     name='path_node'
+        # ),
         
         # 2. PID Longitudinal Node (Throttle Control)
         Node(
@@ -52,13 +52,13 @@ def generate_launch_description():
             condition=UnlessCondition(use_gazebo),
         ),
 
-        Node(
-            package='control_test',
-            executable='pid_tuner',
-            name='pid_tuner',
-            remappings=state_remappings,
-            output='screen'
-        ),
+        # Node(
+        #     package='control_test',
+        #     executable='pid_tuner',
+        #     name='pid_tuner',
+        #     remappings=state_remappings,
+        #     output='screen'
+        # ),
 
         # 5. Open RViz2 automatically
         ExecuteProcess(
