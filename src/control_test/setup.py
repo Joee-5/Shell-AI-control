@@ -29,6 +29,7 @@ setup(
             'path_node = control_test.path:main',
             'odom_node = control_test.odom:main',
             'pid_tuner = control_test.pid_tuner:main',
+            'velocity_profile = control_test.velocity_profile:main',
         ],
     },
 )

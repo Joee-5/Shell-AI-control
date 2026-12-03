@@ -162,6 +162,7 @@ import numpy as np
 from scipy.interpolate import splprep, splev
 import rclpy
 from rclpy.node import Node
+from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from geometry_msgs.msg import Point
 from shell_interfaces.msg import Boundary, Obstacle, ObstacleArray
 
@@ -570,9 +571,9 @@ class FakePerception(Node):
         self.right_pub = self.create_publisher(Boundary, '/right_boundary', 10)
         self.obs_pub = self.create_publisher(ObstacleArray, '/obstacles', 10)
 
-        # Candidate paths to locate track.dae across different team setups:
+        # Prefer the mesh from the simulator package in the active ROS workspace.
         dae_candidates = [
-            # 1. Official installed package location (standard ROS 2):
+            os.path.expanduser('~/shell_urban_simulator/src/shell_car_model/track/meshes/track.dae'),
             os.path.join(os.path.expanduser('~'), 'Desktop/Racing_Team/shell_urban_simulator/src/shell_car_model/track/meshes/track.dae'),
             os.path.join(os.path.expanduser('~'), 'Desktop/racing team/shell_urban_simulator/src/shell_car_model/track/meshes/track.dae'),
             # 2. Inside the control repository (track_testing_ws):
@@ -580,17 +581,24 @@ class FakePerception(Node):
             # 3. Direct relative to home:
             os.path.expanduser('~/shellsim/Shell-AI-control/track_testing_ws/src/track_visualizer/meshes/track.dae'),
         ]
-        dae_path = None
-        for cand in dae_candidates:
-            cand = os.path.abspath(cand)
-            if os.path.exists(cand):
-                dae_path = cand
-                break
+        try:
+            simulator_share = get_package_share_directory('shell_car_model')
+        except PackageNotFoundError:
+            pass
+        else:
+            dae_candidates.insert(0, os.path.join(simulator_share, 'track', 'meshes', 'track.dae'))
+        dae_path = next((os.path.abspath(path) for path in dae_candidates if os.path.isfile(path)), None)
 
         self.is_random_mode = map_name.startswith('random')
 
-        if map_name == 'gazebo' and dae_path and os.path.exists(dae_path):
+        if map_name == 'gazebo':
+            if dae_path is None:
+                raise FileNotFoundError(
+                    "Gazebo track.dae not found. Source the shell_car_model workspace."
+                )
             self.left_points, self.right_points, self.obstacles = extract_gazebo_track_from_dae(dae_path)
+            if not self.left_points or not self.right_points:
+                raise ValueError(f"Gazebo track mesh has no usable boundaries: {dae_path}")
             self.get_logger().info(
                 f"[map_name=gazebo] Loaded EXACT Gazebo track from {dae_path}: "
                 f"{len(self.left_points)} left pts, {len(self.right_points)} right pts, "
@@ -599,15 +607,15 @@ class FakePerception(Node):
         elif self.is_random_mode:
             # Pick which track geometry to use ('random_gazebo', 'random_map1', 'random_map2', 'random_map3', or 'random' which picks a random circuit too!)
             rng = np.random.default_rng()
-            if map_name == 'random_gazebo' and os.path.exists(dae_path):
+            if map_name == 'random_gazebo' and dae_path:
                 base_choice = 'gazebo'
                 self.left_points, self.right_points, _ = extract_gazebo_track_from_dae(dae_path)
             else:
                 if map_name in ('random_map1', 'random_map2', 'random_map3'):
                     base_choice = map_name.replace('random_', '')
                 else:
-                    base_choice = str(rng.choice(['map1', 'map2', 'map3', 'gazebo'] if os.path.exists(dae_path) else ['map1', 'map2', 'map3']))
-                if base_choice == 'gazebo' and os.path.exists(dae_path):
+                    base_choice = str(rng.choice(['map1', 'map2', 'map3', 'gazebo'] if dae_path else ['map1', 'map2', 'map3']))
+                if base_choice == 'gazebo' and dae_path:
                     self.left_points, self.right_points, _ = extract_gazebo_track_from_dae(dae_path)
                 else:
                     self.left_points, self.right_points, _ = generate_shell_custom_map(base_choice)

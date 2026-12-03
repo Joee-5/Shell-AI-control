@@ -18,12 +18,20 @@ def generate_launch_description():
             description='Use odometry and velocity commands from the Gazebo simulator interface.',
         ),
 
-        # 1. Path Publisher Node (The Track)
-        # Node(
-        #     package='control_test',
-        #     executable='path_node',
-        #     name='path_node'
-        # ),
+        # 1. Velocity Profiler Node
+        Node(
+            package='control_test',
+            executable='velocity_profile',
+            name='velocity_profiler',
+            parameters=[{
+                'max_speed': 4.16667,
+                'max_lateral_acceleration': 0.6,
+                'max_acceleration': 1.5,
+                'max_braking': 1.0,
+            }],
+            remappings=state_remappings,
+            output='screen',
+        ),
         
         # 2. PID Longitudinal Node (Throttle Control)
         Node(
@@ -51,14 +59,6 @@ def generate_launch_description():
             name='odom_node',
             condition=UnlessCondition(use_gazebo),
         ),
-
-        # Node(
-        #     package='control_test',
-        #     executable='pid_tuner',
-        #     name='pid_tuner',
-        #     remappings=state_remappings,
-        #     output='screen'
-        # ),
 
         # 5. Open RViz2 automatically
         ExecuteProcess(

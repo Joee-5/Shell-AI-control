@@ -1,151 +1,475 @@
 import rclpy
 from rclpy.node import Node
 from rclpy.time import Time
-from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
+from rclpy.qos import (
+    QoSProfile,
+    ReliabilityPolicy,
+    HistoryPolicy,
+    DurabilityPolicy
+)
+
 import math
 import numpy as np
+
 from std_msgs.msg import Float32
 from nav_msgs.msg import Odometry, Path
+
 from tf2_ros import Buffer, TransformException, TransformListener
+
 
 # ==============================================================================
 # TUNABLE PARAMETERS
 # ==============================================================================
-WHEELBASE = 1.8           #
-MAX_STEER_DEG = 20.0      #
-CRUISE_VELOCITY = 4.0     #
-K_LD = 0.7                
-LD_MIN = 1.6              
-LD_MAX = 5.8              # Added variable
-STOP_DIST = 15.0         
-GOAL_TOLERANCE = 0.1
-DECEL_RATE = 0.5    
+
+WHEELBASE = 1.8
+MAX_STEER_DEG = 20.0
+GAZEBO_REAR_AXLE_OFFSET = 0.805  # m behind the odometry origin
+GAZEBO_LOOKAHEAD_TIME = 4.0 / 3.0  # s
+GAZEBO_LOOKAHEAD_MIN = 3.5  # m
+GAZEBO_LOOKAHEAD_MAX = 5.5  # m
+GAZEBO_CURVE_PREVIEW = 6.0  # m
+GAZEBO_TIGHT_CURVATURE = 0.08  # 1/m
+
+K_LD = 0.7
+LD_MIN = 1.6
+LD_MAX = 5.8
+
 # ==============================================================================
 
+
 class SprintPurePursuitNode(Node):
+
     def __init__(self):
+
         super().__init__('pure_node')
-        self.x, self.y, self.yaw, self.v = 0.0, 0.0, 0.0, 0.0
-        self.waypoints, self.last_idx = [], 0
+
+        # --------------------------------------------------
+        # Vehicle State
+        # --------------------------------------------------
+
+        self.x = 0.0
+        self.y = 0.0
+        self.yaw = 0.0
+        self.v = 0.0
+
+        # Target velocity received from Velocity Profiler
+        self.target_v = 0.0
+        self.target_velocity_received = False
+
+        # --------------------------------------------------
+        # Path Data
+        # --------------------------------------------------
+
+        self.waypoints = []
+        self.last_idx = 0
+
         self.path_xy = np.empty((0, 2))
         self.path_distances = np.empty(0)
-        self.use_gazebo = self.declare_parameter('use_gazebo', False).value
+        self.path_curvature = np.empty(0)
+
+        # --------------------------------------------------
+        # Gazebo Configuration
+        # --------------------------------------------------
+
+        self.use_gazebo = self.declare_parameter(
+            'use_gazebo', False
+        ).value
+
         if self.use_gazebo:
+
             self.odom_frames = None
+
             self.tf_buffer = Buffer()
-            self.tf_listener = TransformListener(self.tf_buffer, self)
 
-        qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST, depth=10, durability=DurabilityPolicy.VOLATILE)
-        self.steer_pub = self.create_publisher(Float32, '/steer', qos)
-        self.target_vel_pub = self.create_publisher(Float32, '/target_velocity', qos)
-        
-        self.create_subscription(Odometry, '/state', self.state_cb, qos)
-        self.create_subscription(Path, '/path', self.path_cb, qos)
-        self.create_timer(0.1, self.control_loop)
+            self.tf_listener = TransformListener(
+                self.tf_buffer,
+                self
+            )
 
-        self.stop_signal = False
-        self.create_subscription(Float32,'/stop_signal', self.stop_cb, qos)
-        self.get_logger().info("Stopping at Final Point.")
+        # --------------------------------------------------
+        # QoS Configuration
+        # --------------------------------------------------
 
-    def state_cb(self, msg):
-        self.x, self.y = msg.pose.pose.position.x, msg.pose.pose.position.y
-        self.v = msg.twist.twist.linear.x
-        if self.use_gazebo:
-            self.odom_frames = (msg.header.frame_id, msg.child_frame_id)
-        else:
-            self.update_yaw(msg.pose.pose.orientation)
-
-    def update_yaw(self, q):
-        self.yaw = math.atan2(
-            2.0 * (q.w * q.z + q.x * q.y),
-            1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+        qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=10,
+            durability=DurabilityPolicy.VOLATILE
         )
 
-    def path_cb(self, msg): 
+        # --------------------------------------------------
+        # Publishers
+        # --------------------------------------------------
+
+        self.steer_pub = self.create_publisher(
+            Float32,
+            '/steer',
+            qos
+        )
+
+        # --------------------------------------------------
+        # Subscribers
+        # --------------------------------------------------
+
+        self.create_subscription(
+            Odometry,
+            '/state',
+            self.state_cb,
+            qos
+        )
+
+        self.create_subscription(
+            Path,
+            '/path',
+            self.path_cb,
+            qos
+        )
+
+        # Receive target velocity from Velocity Profiler
+        self.create_subscription(
+            Float32,
+            '/target_velocity',
+            self.target_velocity_cb,
+            qos
+        )
+
+        self.create_subscription(
+            Float32,
+            '/stop_signal',
+            self.stop_cb,
+            qos
+        )
+
+        # --------------------------------------------------
+        # Control Timer
+        # --------------------------------------------------
+
+        self.stop_signal = False
+
+        self.create_timer(
+            0.1,
+            self.control_loop
+        )
+
+        self.get_logger().info(
+            "Pure Pursuit Node Started"
+        )
+
+        self.get_logger().info(
+            "Waiting for Path, Odometry and Target Velocity..."
+        )
+
+    # ======================================================
+    # ODOMETRY CALLBACK
+    # ======================================================
+
+    def state_cb(self, msg):
+
+        self.x = msg.pose.pose.position.x
+        self.y = msg.pose.pose.position.y
+
+        self.v = msg.twist.twist.linear.x
+
+        if self.use_gazebo:
+
+            self.odom_frames = (
+                msg.header.frame_id,
+                msg.child_frame_id
+            )
+
+        else:
+
+            self.update_yaw(
+                msg.pose.pose.orientation
+            )
+
+    # ======================================================
+    # TARGET VELOCITY CALLBACK
+    # ======================================================
+
+    def target_velocity_cb(self, msg):
+
+        self.target_v = max(
+            float(msg.data),
+            0.0
+        )
+
+        self.target_velocity_received = True
+
+    # ======================================================
+    # UPDATE YAW
+    # ======================================================
+
+    def update_yaw(self, q):
+
+        self.yaw = math.atan2(
+            2.0 * (q.w * q.z + q.x * q.y),
+            1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+        )
+
+    # ======================================================
+    # PATH CALLBACK
+    # ======================================================
+
+    def path_cb(self, msg):
+
         self.waypoints = msg.poses
-        points = np.array([
-            (pose.pose.position.x, pose.pose.position.y) for pose in msg.poses
-        ], dtype=float).reshape(-1, 2)
+
+        points = np.array(
+            [
+                (
+                    pose.pose.position.x,
+                    pose.pose.position.y
+                )
+                for pose in msg.poses
+            ],
+            dtype=float
+        ).reshape(-1, 2)
+
         if np.array_equal(points, self.path_xy):
             return
-        self.path_xy = points
-        self.last_idx = 0
-        segment_lengths = np.linalg.norm(np.diff(points, axis=0), axis=1)
-        self.path_distances = np.concatenate(([0.0], np.cumsum(segment_lengths)))
 
-    def lookahead_target(self, lookahead):
+        self.path_xy = points
+
+        self.last_idx = 0
+        self.path_curvature = np.zeros(len(points))
+
+        if len(points) < 2:
+
+            self.path_distances = np.empty(0)
+
+            return
+
+        segments = np.diff(points, axis=0)
+        segment_lengths = np.linalg.norm(segments, axis=1)
+
+        self.path_distances = np.concatenate(
+            ([0.0], np.cumsum(segment_lengths))
+        )
+
+        incoming, outgoing = segments[:-1], segments[1:]
+        cross = incoming[:, 0] * outgoing[:, 1] - incoming[:, 1] * outgoing[:, 0]
+        chord_lengths = np.linalg.norm(points[2:] - points[:-2], axis=1)
+        denominator = segment_lengths[:-1] * segment_lengths[1:] * chord_lengths
+        np.divide(
+            2.0 * np.abs(cross), denominator,
+            out=self.path_curvature[1:-1], where=denominator > 1e-6
+        )
+
+    def gazebo_lookahead(self, progress):
+        straight_lookahead = np.clip(
+            GAZEBO_LOOKAHEAD_TIME * self.v, GAZEBO_LOOKAHEAD_MIN, GAZEBO_LOOKAHEAD_MAX
+        )
+        distance_ahead = self.path_distances - progress
+        # Fade the influence in on approach and out after passing the bend.
+        weight = np.maximum(0.0, 1.0 - np.maximum(
+            distance_ahead / GAZEBO_CURVE_PREVIEW,
+            -distance_ahead / GAZEBO_LOOKAHEAD_MIN,
+        ))
+        curve_blend = min(1.0, float(np.max(weight * self.path_curvature)) / GAZEBO_TIGHT_CURVATURE)
+        return straight_lookahead + curve_blend * (GAZEBO_LOOKAHEAD_MIN - straight_lookahead)
+
+    # ======================================================
+    # LOOKAHEAD TARGET
+    # ======================================================
+
+    def lookahead_target(self, tracking_position):
+
         if len(self.path_xy) == 1:
+
             return self.path_xy[0]
 
         starts = self.path_xy[self.last_idx:-1]
-        segments = self.path_xy[self.last_idx + 1:] - starts
-        offsets = np.array([self.x, self.y]) - starts
-        lengths_squared = np.sum(segments * segments, axis=1)
+
+        segments = (
+            self.path_xy[self.last_idx + 1:] - starts
+        )
+
+        offsets = (
+            tracking_position - starts
+        )
+
+        lengths_squared = np.sum(
+            segments * segments,
+            axis=1
+        )
+
         fractions = np.divide(
             np.sum(offsets * segments, axis=1),
             lengths_squared,
             out=np.zeros(len(segments)),
-            where=lengths_squared > 0.0,
+            where=lengths_squared > 0.0
         ).clip(0.0, 1.0)
-        projections = starts + fractions[:, None] * segments
-        nearest = int(np.argmin(np.sum((projections - [self.x, self.y]) ** 2, axis=1)))
+
+        projections = (
+            starts + fractions[:, None] * segments
+        )
+
+        nearest = int(
+            np.argmin(
+                np.sum(
+                    (projections - tracking_position) ** 2,
+                    axis=1
+                )
+            )
+        )
+
         self.last_idx += nearest
-        segment_start, segment_end = self.path_distances[self.last_idx:self.last_idx + 2]
-        progress = segment_start + fractions[nearest] * (segment_end - segment_start)
+
+        segment_start, segment_end = (
+            self.path_distances[
+                self.last_idx:self.last_idx + 2
+            ]
+        )
+
+        progress = (
+            segment_start
+            + fractions[nearest] * (segment_end - segment_start)
+        )
+
+        if self.use_gazebo:
+            lookahead = self.gazebo_lookahead(progress)
+        else:
+            lookahead = np.clip(K_LD * self.target_v, LD_MIN, LD_MAX)
         target_distance = progress + lookahead
+
         return [
-            np.interp(target_distance, self.path_distances, coordinate)
+            np.interp(
+                target_distance,
+                self.path_distances,
+                coordinate
+            )
             for coordinate in self.path_xy.T
         ]
 
-    def stop_cb(self, msg):
-        self.stop_signal = bool(msg.data)  # True if data != 0
-        if self.stop_signal:
-            self.get_logger().info("Stop signal received!")
+    # ======================================================
+    # STOP CALLBACK
+    # ======================================================
 
+    def stop_cb(self, msg):
+
+        self.stop_signal = bool(msg.data)
+
+        if self.stop_signal:
+
+            self.get_logger().info(
+                "Stop signal received!"
+            )
+
+    # ======================================================
+    # CONTROL LOOP
+    # ======================================================
 
     def control_loop(self):
-        if not self.waypoints: return
+
+        # Wait until Path is available
+        if len(self.path_xy) < 2:
+            return
+
+        # Wait until target velocity is received
+        if not self.target_velocity_received:
+            return
+
+        # --------------------------------------------------
+        # Update Yaw using TF in Gazebo
+        # --------------------------------------------------
+
         if self.use_gazebo:
+
             if not self.odom_frames or not all(self.odom_frames):
                 return
+
             odom_frame, base_frame = self.odom_frames
+
             try:
-                transform = self.tf_buffer.lookup_transform(odom_frame, base_frame, Time())
+
+                transform = self.tf_buffer.lookup_transform(
+                    odom_frame,
+                    base_frame,
+                    Time()
+                )
+
             except TransformException:
+
                 return
-            self.update_yaw(transform.transform.rotation)
-        
-        # 1. Adaptive Lookahead
-        ld = np.clip(K_LD * self.v, LD_MIN, LD_MAX)
 
-        # 2. Find target point
-        target_x, target_y = self.lookahead_target(ld)
+            self.update_yaw(
+                transform.transform.rotation
+            )
 
-        # 3. Sprint Stopping Logic
-        final_wp = self.waypoints[-1].pose.position
-        dist_to_end = math.sqrt((final_wp.x - self.x)**2 + (final_wp.y - self.y)**2)
-        
-        if self.stop_signal:
-            target_vel = max(self.v - DECEL_RATE * 0.1, 0.0)
+        # --------------------------------------------------
+        # 1. Choose the tracking point and lookahead
+        # --------------------------------------------------
 
-        if dist_to_end < GOAL_TOLERANCE:
-            target_vel = 0.0
-        elif dist_to_end < STOP_DIST:
-            target_vel = max(math.sqrt(dist_to_end / STOP_DIST) * CRUISE_VELOCITY, 0.2)
-        else:
-            target_vel = float(CRUISE_VELOCITY)
-        
-        # 4. Steering Calculation
-        dx, dy = target_x - self.x, target_y - self.y
-        local_y = -dx * math.sin(self.yaw) + dy * math.cos(self.yaw)
-        steer_rad = math.atan2(2.0 * WHEELBASE * local_y, dx**2 + dy**2)
-        final_steer = np.clip(math.degrees(steer_rad), -MAX_STEER_DEG, MAX_STEER_DEG)
-        
-        self.steer_pub.publish(Float32(data=float(final_steer)))
-        self.target_vel_pub.publish(Float32(data=float(target_vel)))
+        tracking_position = np.array([self.x, self.y])
+        if self.use_gazebo:
+            tracking_position -= GAZEBO_REAR_AXLE_OFFSET * np.array([
+                math.cos(self.yaw), math.sin(self.yaw)
+            ])
+
+        # --------------------------------------------------
+        # 2. Find Lookahead Target Point
+        # --------------------------------------------------
+
+        target_x, target_y = self.lookahead_target(tracking_position)
+
+        # --------------------------------------------------
+        # 3. Steering Calculation
+        # --------------------------------------------------
+
+        dx = target_x - tracking_position[0]
+        dy = target_y - tracking_position[1]
+
+        local_y = (
+            -dx * math.sin(self.yaw)
+            + dy * math.cos(self.yaw)
+        )
+
+        steer_rad = math.atan2(
+            2.0 * WHEELBASE * local_y,
+            dx**2 + dy**2
+        )
+
+        final_steer = np.clip(
+            math.degrees(steer_rad),
+            -MAX_STEER_DEG,
+            MAX_STEER_DEG
+        )
+
+        # --------------------------------------------------
+        # 4. Publish Steering Only
+        # --------------------------------------------------
+
+        self.steer_pub.publish(
+            Float32(data=float(final_steer))
+        )
+
+
+# ==============================================================================
+# MAIN
+# ==============================================================================
 
 def main(args=None):
+
     rclpy.init(args=args)
-    rclpy.spin(SprintPurePursuitNode())
-    rclpy.shutdown()
+
+    node = SprintPurePursuitNode()
+
+    try:
+
+        rclpy.spin(node)
+
+    except KeyboardInterrupt:
+
+        pass
+
+    finally:
+
+        node.destroy_node()
+
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+
+    main()

@@ -12,9 +12,13 @@ import matplotlib.pyplot as plt
 # ==========================================
 # STABILIZED PARAMETERS
 # ==========================================
-KP = 1.9          
-KI = 0.47            
-KD = 0.01          
+#KP = 1.9           
+#KI = 0.47            
+#KD = 0.01
+KP = 3.4006       
+KI = 0.4398           
+KD = 0.0336
+
 control_period = 0.1 
 MAX_THROTTLE = 1.0   
 MAX_LOG_LEN = 200    
@@ -22,6 +26,9 @@ STOP_TOLERANCE = 0.2  # [m] Distance to final point to kill throttle
 GAZEBO_MAX_SPEED = 4.16667  # m/s
 GAZEBO_WHEELBASE = 1.8  # m
 GAZEBO_STEERING_LIMIT = 20.0  # degrees
+GAZEBO_KP = 0.35
+GAZEBO_KI = 0.12
+GAZEBO_KD = 0.01
 
 class PIDController(Node):
     def __init__(self): 
@@ -32,6 +39,7 @@ class PIDController(Node):
         self.x, self.y = 0.0, 0.0 # Tracking position
         self.last_error = 0.0
         self.integral_error = 0.0
+        self.last_gazebo_speed = None
         self.velocity_errors = []
         self.final_point = None # Stores the end of the track
 
@@ -93,6 +101,27 @@ class PIDController(Node):
             )
         self.cmd_vel_pub.publish(command)
 
+    def gazebo_speed_command(self, target_v, error, dt):
+        speed_rate = 0.0
+        if self.last_gazebo_speed is not None:
+            speed_rate = (self.current_v - self.last_gazebo_speed) / dt
+        self.last_gazebo_speed = self.current_v
+
+        baseline = target_v + GAZEBO_KP * error - GAZEBO_KD * speed_rate
+        integral = float(np.clip(self.integral_error + error * dt, -2.0, 2.0))
+        candidate = baseline + GAZEBO_KI * integral
+        # Integrate inside the limits or when the error drives the command back in range.
+        if (
+            0.0 <= candidate <= GAZEBO_MAX_SPEED
+            or (candidate > GAZEBO_MAX_SPEED and error < 0.0)
+            or (candidate < 0.0 and error > 0.0)
+        ):
+            self.integral_error = integral
+
+        return float(np.clip(
+            baseline + GAZEBO_KI * self.integral_error, 0.0, GAZEBO_MAX_SPEED
+        ))
+
     def path_cb(self, msg):
         # Extract the final waypoint from the path
         if len(msg.poses) > 0:
@@ -108,6 +137,7 @@ class PIDController(Node):
             # Reset integral and last error to prevent overshoot
             self.integral_error = 0.0
             self.last_error = 0.0
+            self.last_gazebo_speed = None
       
             if self.resume_timer is not None:   #start a timer to auto-resume
                 self.resume_timer.cancel()
@@ -130,44 +160,36 @@ class PIDController(Node):
         throttle = 0.0
         error = 0.0
 
-        # --- STOP SIGNAL LOGIC ---
-        if self.stop_signal:
-            throttle = 0.0
+        target_v = self.target_v
+        should_stop = self.stop_signal
+        if not should_stop and self.final_point is not None:
+            distance = math.hypot(self.final_point.x - self.x, self.final_point.y - self.y)
+            if distance < STOP_TOLERANCE:
+                self.get_logger().info("🏁 End reached: Cutting throttle")
+                should_stop = True
+        if should_stop:
             target_v = 0.0
-        else:
-            # --- END OF PATH STOP ---
-            if self.final_point is not None:
-                dist_to_end = math.sqrt((self.final_point.x - self.x)**2 + (self.final_point.y - self.y)**2)
-                if dist_to_end < STOP_TOLERANCE:
-                    self.get_logger().info("🏁 End reached: Cutting throttle")
-                    throttle = 0.0
-                    target_v = 0.0
-                else:
-                    # --- PID CALCULATION ---
-                    target_v = self.target_v
-                    error = target_v - self.current_v
-                    self.velocity_errors.append(error)
-                    self.integral_error = np.clip(self.integral_error + (error * dt), -2.0, 2.0)
 
-                    p_term = KP * error
-                    i_term = KI * self.integral_error
-                    d_term = KD * (error - self.last_error) / dt
-                    self.last_error = error
-
-                    throttle = np.clip(p_term + i_term + d_term, -1.0, MAX_THROTTLE)
+        if self.cmd_vel_pub is not None:
+            if not math.isfinite(target_v) or target_v <= 0.0 or self.steering_rad is None:
+                target_v = 0.0
+                self.integral_error = 0.0
+                self.last_gazebo_speed = None
             else:
-                # No final point yet, just use PID
-                target_v = self.target_v
+                target_v = min(target_v, GAZEBO_MAX_SPEED)
                 error = target_v - self.current_v
                 self.velocity_errors.append(error)
-                self.integral_error = np.clip(self.integral_error + (error * dt), -2.0, 2.0)
-
-                p_term = KP * error
-                i_term = KI * self.integral_error
-                d_term = KD * (error - self.last_error) / dt
-                self.last_error = error
-
-                throttle = np.clip(p_term + i_term + d_term, -1.0, MAX_THROTTLE)
+                speed_command = self.gazebo_speed_command(target_v, error, dt)
+                throttle = speed_command / GAZEBO_MAX_SPEED
+        elif not should_stop:
+            error = target_v - self.current_v
+            self.velocity_errors.append(error)
+            self.integral_error = np.clip(self.integral_error + error * dt, -2.0, 2.0)
+            p_term = KP * error
+            i_term = KI * self.integral_error
+            d_term = KD * (error - self.last_error) / dt
+            self.last_error = error
+            throttle = np.clip(p_term + i_term + d_term, -1.0, MAX_THROTTLE)
 
         # Publish throttle and log data
         self.publish_throttle(throttle)
@@ -195,7 +217,7 @@ class PIDController(Node):
                 if len(self.time_log) > 1:
                     ax1.clear()
                     ax2.clear()
-                    ax1.plot(self.time_log, self.target_log, label="Target (4.0 m/s)")
+                    ax1.plot(self.time_log, self.target_log, label="Target Speed")
                     ax1.plot(self.time_log, self.actual_log, label="Actual Speed")
                     ax1.set_ylabel("Speed (m/s)")
                     ax1.legend()
